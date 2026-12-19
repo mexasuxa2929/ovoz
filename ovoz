@@ -1,0 +1,1186 @@
+#!/usr/bin/env python3
+"""Ovoz — OpenCode orqali kompyuterni ovoz bilan boshqarish.
+
+Mikrofon -> nutq matni (OpenCode/Gemini) -> OpenCode agenti -> javob matn/ovoz bilan.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import glob
+import json
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import wave
+
+import numpy as np
+
+HOME = os.path.expanduser("~")
+STATE_DIR = os.path.expanduser("~/.local/share/ovoz")
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
+CLI_CACHE = os.path.join(STATE_DIR, "cli_path")
+
+OPENCODE_DB = os.path.expanduser("~/.local/share/opencode/opencode.db")
+RUNE_DB = os.path.expanduser("~/.local/share/rune-opencode.stable/opencode.sqlite")
+STT_WORKDIR = "/tmp/opencode"
+
+STT_MODEL = os.environ.get("OVOZ_STT_MODEL", "opencode-go/gemini-4-argon")
+TTS_VOICE = os.environ.get("OVOZ_TTS_VOICE", "uz-UZ-SardorNeural")
+STT_PROMPT = (
+    "Audio fayldagi nutqni o'zbek lotin yozuvida aynan yozib ber. "
+    "Bu kompyuterga aytilgan ovozli buyruq. Faqat eshitilgan matnni qaytar, izoh yozma."
+)
+
+
+def find_cli() -> str:
+    """Eng yangi ishchi opencode-cli yo'lini topadi (Rune Desktop 2.6+ ustuvor)."""
+    patterns = [
+        "~/.local/share/rune-opencode.stable/cli/*/opencode-cli",
+        "~/.local/share/rune-opencode*/cli/*/opencode-cli",
+        "~/.config/ai.opencode.desktop/cli/*/opencode-cli",
+    ]
+    cands: list[str] = []
+    for pat in patterns:
+        for p in sorted(glob.glob(os.path.expanduser(pat))):
+            if os.path.isfile(p) and os.access(p, os.X_OK):
+                cands.append(p)
+    if cands:
+        # Eng oxirgi o'rnatilgan / yangilangan CLI ni tanlaymiz
+        cli = max(cands, key=lambda p: os.path.getmtime(p))
+    else:
+        cli = shutil.which("opencode-cli") or shutil.which("opencode") or "opencode"
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        open(CLI_CACHE, "w").write(cli)
+    except OSError:
+        pass
+    return cli
+
+
+def load_state() -> dict:
+    try:
+        return json.load(open(STATE_FILE))
+    except Exception:
+        return {}
+
+
+def save_state(state: dict) -> None:
+    os.makedirs(STATE_DIR, exist_ok=True)
+    json.dump(state, open(STATE_FILE, "w"))
+
+
+def short_dir(path: str | None) -> str:
+    if not path:
+        return ""
+    p = path.rstrip("/") or "/"
+    if p == HOME:
+        return "~"
+    if p.startswith(HOME + "/"):
+        rel = p[len(HOME) + 1 :]
+        parts = rel.split("/")
+        return parts[-1] if len(parts) >= 2 and parts[0] == "Desktop" else "~/" + rel
+    return os.path.basename(p) or p
+
+
+def pretty_dir(path: str | None) -> str:
+    if not path:
+        return ""
+    p = path.rstrip("/") or "/"
+    if p == HOME:
+        return "~"
+    if p.startswith(HOME + "/"):
+        return "~/" + p[len(HOME) + 1 :]
+    return p
+
+
+# ------------------------------------------------ OpenCode DB & Desktop holati
+
+
+def desktop_state() -> dict:
+    """Rune OpenCode Desktop oynasidagi ochiq tablar va faol sessiyani o'qiydi."""
+    res: dict = {"active_session": None, "open_tabs": [], "active_dir": None}
+    if not os.path.isfile(RUNE_DB):
+        return res
+    state = load_state()
+    stt_sid = state.get("stt_session")
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            dst = os.path.join(td, "opencode.sqlite")
+            for ext in ("", "-wal", "-shm"):
+                src = RUNE_DB + ext
+                if os.path.exists(src):
+                    shutil.copy2(src, dst + ext)
+            conn = sqlite3.connect(dst)
+            rows = conn.execute(
+                "SELECT name, key, value, updated_at FROM state "
+                "WHERE name LIKE 'opencode.window.%.dat' "
+                "AND key IN ('lastActiveUrl', 'tabs', 'tabs.recent') "
+                "ORDER BY updated_at DESC"
+            ).fetchall()
+            conn.close()
+    except Exception:
+        return res
+
+    by_win: dict[str, dict[str, tuple[str, int]]] = {}
+    win_time: dict[str, int] = {}
+    for name, key, val, upd in rows:
+        by_win.setdefault(name, {})[key] = (val, upd or 0)
+        win_time[name] = max(win_time.get(name, 0), upd or 0)
+
+    if not by_win:
+        return res
+
+    latest_win = max(win_time, key=lambda w: win_time[w])
+    wdata = by_win[latest_win]
+
+    tabs_raw = wdata.get("tabs", ("[]", 0))[0]
+    draft_dirs: dict[str, str] = {}
+    open_tabs: list[str] = []
+    try:
+        for t in json.loads(tabs_raw):
+            if t.get("type") == "session":
+                sid = t.get("sessionId")
+                if sid and sid != stt_sid and sid not in open_tabs:
+                    open_tabs.append(sid)
+            elif t.get("type") == "draft":
+                did = t.get("draftID")
+                ddir = t.get("directory")
+                if did and ddir:
+                    draft_dirs[did] = ddir
+    except Exception:
+        pass
+    res["open_tabs"] = open_tabs
+
+    last_url_raw = wdata.get("lastActiveUrl", ("", 0))[0]
+    try:
+        last_url = json.loads(last_url_raw) if last_url_raw.startswith('"') else last_url_raw
+    except Exception:
+        last_url = last_url_raw
+
+    m = re.search(r"/session/(ses_[A-Za-z0-9]+)", last_url or "")
+    if m and m.group(1) != stt_sid:
+        res["active_session"] = m.group(1)
+    else:
+        dm = re.search(r"draftId=(draft_[A-Za-z0-9]+)", last_url or "")
+        if dm and dm.group(1) in draft_dirs:
+            res["active_dir"] = draft_dirs[dm.group(1)]
+
+    # Agar lastActiveUrl settings/draft bo'lsa, tabs.recent yoki yagona ochiq tabni tekshiramiz
+    if not res["active_session"]:
+        rec_raw = wdata.get("tabs.recent", ("", 0))[0]
+        rm = re.search(r"(ses_[A-Za-z0-9]+)", rec_raw or "")
+        if rm and rm.group(1) != stt_sid and rm.group(1) in open_tabs:
+            res["active_session"] = rm.group(1)
+
+    return res
+
+
+def desktop_active_session() -> str | None:
+    """OpenCode Desktop'da hozir tanlangan sessiya ID sini qaytaradi."""
+    sid = desktop_state().get("active_session")
+    if sid and get_session_info(sid):
+        return sid
+    return None
+
+
+def _open_opencode_db() -> sqlite3.Connection | None:
+    if not os.path.isfile(OPENCODE_DB):
+        return None
+    try:
+        return sqlite3.connect(f"file:{OPENCODE_DB}?mode=ro", uri=True, timeout=3.0)
+    except Exception:
+        return None
+
+
+def get_session_info(session_id: str) -> dict | None:
+    """Sessiya haqida ma'lumot (id, title, directory, archived)."""
+    if not session_id:
+        return None
+    conn = _open_opencode_db()
+    if conn is None:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT id, title, directory, time_updated, time_viewed, time_archived "
+            "FROM session_v2 WHERE id = ?",
+            (session_id,),
+        ).fetchone()
+        if not row:
+            return None
+        if row[5] is not None:  # arxivlangan
+            return None
+        return {
+            "id": row[0],
+            "title": row[1] or "Nomsiz sessiya",
+            "directory": row[2] or "",
+            "time_updated": row[3] or 0,
+            "time_viewed": row[4] or 0,
+        }
+    except Exception:
+        return None
+    finally:
+        conn.close()
+
+
+def get_sessions(directory: str | None = None, limit: int = 100) -> list[dict]:
+    """OpenCode'dagi barcha (yoki tanlangan loyihadagi) faol sessiyalarni qaytaradi."""
+    state = load_state()
+    stt_sid = state.get("stt_session")
+    dstate = desktop_state()
+    open_set = set(dstate.get("open_tabs") or [])
+    target_dir = os.path.abspath(os.path.expanduser(directory)).rstrip("/") if directory else None
+    if target_dir == "":
+        target_dir = "/"
+
+    conn = _open_opencode_db()
+    if conn is not None:
+        try:
+            rows = conn.execute(
+                "SELECT id, title, directory, time_updated, time_viewed "
+                "FROM session_v2 "
+                "WHERE parent_id IS NULL AND time_archived IS NULL "
+                "ORDER BY COALESCE(time_viewed, time_updated) DESC, time_updated DESC"
+            ).fetchall()
+            out: list[dict] = []
+            for sid, title, sdir, t_upd, t_view in rows:
+                if sid == stt_sid:
+                    continue
+                norm_dir = (sdir or "").rstrip("/") or "/"
+                if target_dir and norm_dir != target_dir:
+                    continue
+                if not target_dir and norm_dir.startswith("/tmp/opencode") and sid not in open_set:
+                    continue
+                out.append(
+                    {
+                        "id": sid,
+                        "title": (title or "Nomsiz sessiya").strip(),
+                        "directory": sdir or "",
+                        "time_updated": t_upd or 0,
+                        "time_viewed": t_view or 0,
+                        "is_open": sid in open_set,
+                        "is_active": sid == dstate.get("active_session"),
+                    }
+                )
+                if len(out) >= limit:
+                    break
+            return out
+        except Exception:
+            pass
+        finally:
+            conn.close()
+
+    # Zaxira: CLI orqali
+    cli = find_cli()
+    try:
+        cwd = os.path.abspath(os.path.expanduser(directory)) if directory else None
+        proc = subprocess.run([cli, "session", "list", "--format", "json"], capture_output=True, text=True, cwd=cwd)
+        return json.loads(proc.stdout)
+    except Exception:
+        return []
+
+
+def get_projects() -> list[dict]:
+    """Foydalanuvchi ishlagan barcha OpenCode loyiha papkalarini sessiyalar soni bilan qaytaradi."""
+    sessions = get_sessions(limit=500)
+    by_dir: dict[str, dict] = {}
+    for s in sessions:
+        d = (s.get("directory") or "").rstrip("/") or "/"
+        if d.startswith("/tmp/"):
+            continue
+        if not os.path.isdir(d):
+            continue
+        info = by_dir.setdefault(d, {"directory": d, "count": 0, "last_time": 0, "has_open": False})
+        info["count"] += 1
+        info["last_time"] = max(info["last_time"], s.get("time_viewed") or 0, s.get("time_updated") or 0)
+        if s.get("is_open"):
+            info["has_open"] = True
+
+    conn = _open_opencode_db()
+    if conn is not None:
+        try:
+            for (wtree, t_upd) in conn.execute("SELECT worktree, time_updated FROM project"):
+                if not wtree:
+                    continue
+                d = wtree.rstrip("/") or "/"
+                if d.startswith("/tmp/") or "/faceless-shorts/" in d:
+                    continue
+                if not os.path.isdir(d):
+                    continue
+                info = by_dir.setdefault(d, {"directory": d, "count": 0, "last_time": 0, "has_open": False})
+                info["last_time"] = max(info["last_time"], t_upd or 0)
+        except Exception:
+            pass
+        finally:
+            conn.close()
+
+    for extra in (os.getcwd(), os.path.expanduser("~/Desktop"), HOME):
+        d = extra.rstrip("/") or "/"
+        if os.path.isdir(d) and not d.startswith("/tmp/"):
+            by_dir.setdefault(d, {"directory": d, "count": 0, "last_time": 0, "has_open": False})
+
+    return sorted(
+        by_dir.values(),
+        key=lambda x: (1 if x["has_open"] else 0, 1 if x["count"] > 0 else 0, x["last_time"]),
+        reverse=True,
+    )
+
+
+def list_sessions(directory: str | None = None) -> None:
+    """Barcha loyihalardagi sessiyalarni tushunarli jadvalda chiqaradi."""
+    sessions = get_sessions(directory=directory, limit=60)
+    if not sessions:
+        print("Sessiyalar topilmadi.")
+        return
+    for s in sessions:
+        badge = "🟢" if s.get("is_open") else "💬"
+        proj = short_dir(s.get("directory"))
+        title = s.get("title") or "Nomsiz sessiya"
+        print(f"{badge}  {s['id']}  [{proj}]  {title}")
+
+
+# ----------------------------------------------------------- Terminal UI menyu
+
+
+def choose(options: list[str], prompt: str = "Tanlang", page_size: int = 14) -> int | None:
+    """Strelkalar (↑/↓, PgUp/PgDn) bilan skroll bo'ladigan tanlash menyusi."""
+    import termios
+    import tty
+
+    if not options:
+        return None
+    try:
+        is_tty = os.isatty(sys.stdin.fileno())
+    except Exception:
+        is_tty = False
+
+    if not is_tty:
+        for i, o in enumerate(options, 1):
+            print(f"{i}. {o}")
+        try:
+            raw = input(f"{prompt} (raqam): ")
+        except (EOFError, KeyboardInterrupt):
+            return None
+        try:
+            i = int(raw.strip()) - 1
+        except ValueError:
+            return None
+        return i if 0 <= i < len(options) else None
+
+    n = len(options)
+    idx = 0
+    vis = min(n, max(5, page_size))
+    rendered_lines = 0
+
+    def _fit(text: str, max_cols: int) -> str:
+        clean = text.replace("\n", " ").replace("\r", "")
+        if len(clean) <= max_cols:
+            return clean
+        return clean[: max(1, max_cols - 1)] + "…"
+
+    def render() -> None:
+        nonlocal rendered_lines
+        cols = max(40, shutil.get_terminal_size((90, 24)).columns - 4)
+        start = max(0, min(idx - vis // 2, n - vis))
+        end = min(n, start + vis)
+
+        if rendered_lines > 0:
+            sys.stdout.write(f"\x1b[{rendered_lines}A")
+
+        header = f"{prompt}  [{idx + 1}/{n}]  (↑/↓ tanlash, Enter kirish, q chiqish)"
+        lines = [f"\x1b[2K\x1b[36m{_fit(header, cols)}\x1b[0m"]
+        for i in range(start, end):
+            line_txt = _fit(options[i], cols - 3)
+            if i == idx:
+                lines.append(f"\x1b[2K\x1b[1;32m▶ {line_txt}\x1b[0m")
+            else:
+                lines.append(f"\x1b[2K  {line_txt}")
+        rendered_lines = len(lines)
+        sys.stdout.write("\x1b[?25l" + "\r\n".join(lines) + "\r\n")
+        sys.stdout.flush()
+
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        render()
+        while True:
+            ch = os.read(fd, 8)
+            if ch in (b"\x1b[A", b"\x1bOA", b"k", b"K"):
+                idx = (idx - 1) % n
+            elif ch in (b"\x1b[B", b"\x1bOB", b"j", b"J"):
+                idx = (idx + 1) % n
+            elif ch == b"\x1b[5~":  # PageUp
+                idx = max(0, idx - vis)
+            elif ch == b"\x1b[6~":  # PageDown
+                idx = min(n - 1, idx + vis)
+            elif ch in (b"\x1b[H", b"\x1b[1~"):
+                idx = 0
+            elif ch in (b"\x1b[F", b"\x1b[4~"):
+                idx = n - 1
+            elif ch in (b"\r", b"\n"):
+                return idx
+            elif ch in (b"q", b"Q", b"\x03", b"\x1b"):
+                return None
+            else:
+                continue
+            render()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        sys.stdout.write("\x1b[?25h\r\n")
+        sys.stdout.flush()
+
+
+def _format_session_choice(s: dict) -> str:
+    title = s.get("title") or "Nomsiz sessiya"
+    proj = short_dir(s.get("directory"))
+    badge = "🟢 [Ochiq tab]" if s.get("is_open") else "💬"
+    proj_tag = f"  [{proj}]" if proj else ""
+    return f"{badge} {title}{proj_tag}"
+
+
+def _pick_from_project() -> dict | None:
+    """Loyihani strelka bilan tanlab, uning ichidagi sessiyalardan birini tanlash."""
+    projects = get_projects()
+    if not projects:
+        return None
+    p_choices = ["⬅️  Orqaga"]
+    for p in projects:
+        d = pretty_dir(p["directory"])
+        cnt = p["count"]
+        mark = "🟢 " if p["has_open"] else "📁 "
+        cnt_txt = f" ({cnt} ta sessiya)" if cnt else " (bo'sh)"
+        p_choices.append(f"{mark}{d}{cnt_txt}")
+
+    pi = choose(p_choices, "Loyiha (papka) tanlang")
+    if pi is None or pi == 0:
+        return None
+
+    proj_dir = projects[pi - 1]["directory"]
+    proj_sessions = get_sessions(directory=proj_dir, limit=60)
+    s_choices = [
+        "⬅️  Orqaga",
+        f"🆕  Shu loyihada yangi sessiya ochish  [{short_dir(proj_dir)}]",
+    ]
+    for s in proj_sessions:
+        badge = "🟢 [Ochiq tab]" if s.get("is_open") else "💬"
+        s_choices.append(f"{badge} {s.get('title') or 'Nomsiz sessiya'}")
+
+    si = choose(s_choices, f"Sessiyani tanlang — {pretty_dir(proj_dir)}")
+    if si is None or si == 0:
+        return None
+    if si == 1:
+        return {"reset": True, "dir": proj_dir}
+    chosen = proj_sessions[si - 2]
+    return {"session": chosen["id"], "dir": chosen.get("directory") or proj_dir}
+
+
+def menu() -> dict:
+    """Interaktiv tanlash: OpenCode'dagi barcha sessiyalar va loyihalar."""
+    while True:
+        dstate = desktop_state()
+        all_sessions = get_sessions(limit=80)
+        by_id = {s["id"]: s for s in all_sessions}
+
+        choices: list[str] = []
+        items: list[dict] = []
+
+        # 1. OpenCode Desktop oynasida hozir ochiq turgan tablar — eng tepada
+        shown_ids: set[str] = set()
+        for tid in dstate.get("open_tabs") or []:
+            s = by_id.get(tid) or get_session_info(tid)
+            if not s:
+                continue
+            s["is_open"] = True
+            choices.append(_format_session_choice(s))
+            items.append({"action": "session", "id": s["id"], "dir": s.get("directory")})
+            shown_ids.add(s["id"])
+
+        # 2. Loyiha (papka) bo'yicha filtrlash va yangi chat
+        choices.append("📁  Loyiha (papka) bo'yicha tanlash...")
+        items.append({"action": "project_menu"})
+
+        default_new_dir = dstate.get("active_dir") or os.getcwd()
+        choices.append(f"🆕  Yangi chat boshlash  [{short_dir(default_new_dir)}]")
+        items.append({"action": "reset", "dir": default_new_dir})
+
+        # 3. Foydalanuvchining qo'lda ishlagan haqiqiy sessiyalari (avto 'Ovozli boshqaruv'dan oldin)
+        manual_sessions = [
+            s for s in all_sessions if s["id"] not in shown_ids and s.get("title") != "Ovozli boshqaruv"
+        ]
+        voice_sessions = [
+            s for s in all_sessions if s["id"] not in shown_ids and s.get("title") == "Ovozli boshqaruv"
+        ]
+
+        for s in manual_sessions + voice_sessions[:3]:
+            choices.append(_format_session_choice(s))
+            items.append({"action": "session", "id": s["id"], "dir": s.get("directory")})
+            shown_ids.add(s["id"])
+
+        i = choose(choices, "Qaysi OpenCode sessiyasida ishlaymiz?")
+        if i is None:
+            return {}
+        it = items[i]
+        if it["action"] == "project_menu":
+            sub = _pick_from_project()
+            if sub:
+                return sub
+            continue
+        if it["action"] == "reset":
+            return {"reset": True, "dir": it.get("dir")}
+        if it["action"] == "session":
+            return {"session": it["id"], "dir": it.get("dir")}
+        return {}
+
+
+def beep() -> None:
+    sys.stdout.write("\a")
+    sys.stdout.flush()
+
+
+def _spawn_media_watcher():
+    """Naushnik play/pause tugmasini MPRIS orqali kuzatuvchi jarayonni ishga tushiradi."""
+    helper = os.path.join(STATE_DIR, "mpris_toggle.py")
+    if not os.path.exists(helper):
+        return None
+    try:
+        return subprocess.Popen(
+            ["/usr/bin/python3", helper],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+    except OSError:
+        return None
+
+
+def _read_command(media, prompt: str = "") -> str:
+    """Enter yoki naushnik play tugmasini kutadi.
+
+    Qaytaradi: '' (Enter), 'toggle' (naushnik tugmasi), 'b'/'q'/... (yozilgan matn),
+    yoki 'cancel' (EOF / Ctrl+C).
+    """
+    import select as _select
+
+    if media is None:
+        try:
+            return input(prompt).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return "cancel"
+
+    fds = [sys.stdin.fileno()]
+    try:
+        fds.append(media.stdout.fileno())
+    except (OSError, ValueError, AttributeError):
+        media = None
+        return _read_command(None, prompt)
+
+    while True:
+        try:
+            ready, _, _ = _select.select(fds, [], [])
+        except (OSError, ValueError, KeyboardInterrupt):
+            return "cancel"
+        for fd in ready:
+            if fd == sys.stdin.fileno():
+                try:
+                    line = sys.stdin.readline()
+                except (OSError, ValueError):
+                    return "cancel"
+                if line == "":
+                    return "cancel"
+                return line.strip().lower()
+            try:
+                line = media.stdout.readline()
+            except (OSError, ValueError):
+                media = None
+                fds = [sys.stdin.fileno()]
+                continue
+            if not line:
+                # kuzatuvchi to'xtadi — media kiritishni o'chiramiz
+                media = None
+                fds = [sys.stdin.fileno()]
+                continue
+            if "toggle" in line:
+                return "toggle"
+
+
+def _read_key(media) -> str:
+    """Bitta tugmani kutadi va normal holatga keltirilgan token qaytaradi.
+
+    Tokens: 'enter' | 'toggle' | 'back' (Ctrl+B) | 'quit' (Ctrl+Q) | 'cancel' | 'other'.
+    """
+    import select as _select
+    import termios
+    import tty
+
+    if not sys.stdin.isatty():
+        c = _read_command(media)
+        if c == "toggle":
+            return "toggle"
+        if c == "cancel":
+            return "cancel"
+        if c == "":
+            return "enter"
+        if c in ("b", "back", "orqaga", "0", "m", "menu", "s"):
+            return "back"
+        if c in ("q", "quit", "exit"):
+            return "quit"
+        return "other"
+
+    tty_fd = sys.stdin.fileno()
+    old = termios.tcgetattr(tty_fd)
+    tty.setraw(tty_fd)
+    fds = [tty_fd]
+    if media is not None:
+        try:
+            fds.append(media.stdout.fileno())
+        except Exception:
+            media = None
+    try:
+        while True:
+            try:
+                ready, _, _ = _select.select(fds, [], [])
+            except KeyboardInterrupt:
+                return "cancel"
+            for fd in ready:
+                if media is not None and fd == media.stdout.fileno():
+                    try:
+                        line = media.stdout.readline()
+                    except Exception:
+                        media = None
+                        fds = [tty_fd]
+                        break
+                    if not line:
+                        media = None
+                        fds = [tty_fd]
+                        break
+                    if "toggle" in line:
+                        return "toggle"
+                    break
+                ch = os.read(tty_fd, 8)
+                if not ch:
+                    return "cancel"
+                if ch in (b"\r", b"\n"):
+                    return "enter"
+                if ch in (b"\x02", b"b", b"B", b"m", b"M", b"\x1b", b"\x7f", b"\x08"):
+                    return "back"
+                if ch in (b"\x11", b"\x03", b"q", b"Q"):
+                    return "quit"
+                return "other"
+    finally:
+        try:
+            termios.tcsetattr(tty_fd, termios.TCSADRAIN, old)
+        except Exception:
+            pass
+        sys.stdout.write("\r\n")
+        sys.stdout.flush()
+
+
+# ---------------------------------------------------------------- recording
+
+
+def _write_wav(path: str, pcm: bytes, rate: int = 16000) -> None:
+    w = wave.open(path, "wb")
+    w.setnchannels(1)
+    w.setsampwidth(2)
+    w.setframerate(rate)
+    w.writeframes(pcm)
+    w.close()
+
+
+def record_enter(path: str, media=None) -> str:
+    """Enter yoki naushnik play tugmasi bosilganda yozadi; Ctrl+B — orqaga, Ctrl+Q — chiqish.
+
+    Qaytaradi: 'ok' | 'menu' | 'cancel' | 'empty'
+    """
+    print(
+        "\n[Enter] — gapirish  |  [Ctrl+B] — orqaga (menyuga)  |  [Ctrl+Q] — chiqish",
+        flush=True,
+    )
+    k = _read_key(media)
+    if k == "back":
+        return "menu"
+    if k in ("quit", "cancel"):
+        return "cancel"
+
+    proc = subprocess.Popen(
+        ["pw-record", "--format", "s16", "--rate", "16000", "--channels", "1", path],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    time.sleep(0.25)
+    beep()
+    print("🎙  Gapiring... (to'xtatish: Enter yoki naushnik play  |  orqaga: Ctrl+B  |  chiqish: Ctrl+Q)", flush=True)
+    k = _read_key(media)
+    proc.send_signal(signal.SIGINT)
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    beep()
+    if k == "back":
+        return "menu"
+    if k in ("quit", "cancel"):
+        return "cancel"
+    return "ok" if (os.path.exists(path) and os.path.getsize(path) > 1000) else "empty"
+
+
+def record_vad(path: str, max_seconds: float = 30.0, silence_seconds: float = 1.4) -> str:
+    """Qo'lda bosmasdan yozadi: nutq boshlanishini kutadi, jimlik kelganda to'xtaydi.
+
+    Tinglayotganda klaviaturadan 'b' yoki Esc — orqaga (sessiya menyusiga), 'q' — chiqish.
+    Qaytaradi: 'ok' | 'menu' | 'cancel' | 'empty'
+    """
+    import select
+    import termios
+    import tty
+
+    rate = 16000
+    block = 320  # 20 ms
+    proc = subprocess.Popen(
+        ["pw-record", "--format", "s16", "--rate", str(rate), "--channels", "1", "--raw", "-"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    assert proc.stdout is not None
+
+    tty_fd = None
+    old_attrs = None
+    try:
+        if sys.stdin.isatty():
+            tty_fd = sys.stdin.fileno()
+            old_attrs = termios.tcgetattr(tty_fd)
+            tty.setraw(tty_fd)
+    except Exception:
+        tty_fd = None
+        old_attrs = None
+
+    print("🎙  Gapiring...  (orqaga: Ctrl+B  |  chiqish: Ctrl+Q)", flush=True)
+    frames: list[np.ndarray] = []
+    noise = []
+    speaking = False
+    silence_blocks = 0
+    started = time.monotonic()
+    threshold = 0.005
+    key_result: str | None = None
+    try:
+        while True:
+            if tty_fd is not None:
+                try:
+                    while select.select([tty_fd], [], [], 0)[0]:
+                        ch = os.read(tty_fd, 1)
+                        if not ch:
+                            break
+                        if ch in (b"b", b"B", b"\x1b", b"\x7f", b"\x08", b"m", b"M", b"\x02"):
+                            key_result = "menu"
+                            break
+                        if ch in (b"q", b"Q", b"\x03", b"\x11"):
+                            key_result = "cancel"
+                            break
+                    if key_result:
+                        break
+                except Exception:
+                    tty_fd = None
+
+            raw = proc.stdout.read(block * 2)
+            if not raw or len(raw) < block * 2:
+                break
+            chunk = np.frombuffer(raw, np.int16)
+            rms = float(np.sqrt(np.mean((chunk.astype(np.float32) / 32768.0) ** 2)))
+            now = time.monotonic()
+
+            if not speaking:
+                if len(noise) < 15:  # birinchi ~0.3 s — fon shovqini
+                    noise.append(rms)
+                    continue
+                floor = max(float(np.median(noise)), 0.0005)
+                threshold = max(0.005, floor * 2.5)
+                if rms > threshold:
+                    speaking = True
+                    beep()
+                    frames.append(chunk)
+                elif now - started > 90:
+                    break
+            else:
+                frames.append(chunk)
+                if rms < max(0.003, threshold * 0.5):
+                    silence_blocks += 1
+                else:
+                    silence_blocks = 0
+                if silence_blocks * (block / rate) >= silence_seconds:
+                    break
+                if sum(len(f) for f in frames) / rate >= max_seconds:
+                    break
+    except KeyboardInterrupt:
+        key_result = "cancel"
+    finally:
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        if tty_fd is not None and old_attrs is not None:
+            try:
+                termios.tcsetattr(tty_fd, termios.TCSADRAIN, old_attrs)
+            except Exception:
+                pass
+    if key_result:
+        return key_result
+    if not speaking or not frames:
+        return "empty"
+    pcm = np.concatenate(frames).astype(np.int16).tobytes()
+    _write_wav(path, pcm, rate)
+    return "ok"
+
+
+def wav_is_usable(path: str) -> bool:
+    try:
+        w = wave.open(path, "rb")
+        n = w.getnframes()
+        a = np.frombuffer(w.readframes(n), np.int16).astype(np.float32) / 32768.0
+        w.close()
+        if len(a) / 16000 < 0.35:
+            return False
+        rms = float(np.sqrt(np.mean(a**2)))
+        return rms > 0.0015
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------- opencode calls
+
+
+def _stream_json(cmd: list[str], on_session=None, quiet: bool = False, cwd: str | None = None) -> tuple[str, str | None, str]:
+    """opencode run --format json ni ishga tushiradi, matnni jonli chiqaradi."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        cwd=cwd,
+    )
+    texts: list[str] = []
+    session_id = None
+    notified = False
+    first = True
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if ev.get("sessionID"):
+                session_id = ev["sessionID"]
+                if on_session and not notified:
+                    notified = True
+                    on_session(session_id)
+            typ = ev.get("type")
+            if typ == "text":
+                t = ev.get("part", {}).get("text", "")
+                if t:
+                    if not quiet:
+                        if first:
+                            print("\n🤖 ", end="", flush=True)
+                            first = False
+                        print(t, end="", flush=True)
+                    texts.append(t)
+    except KeyboardInterrupt:
+        proc.terminate()
+    finally:
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    err = proc.stderr.read() if proc.stderr else ""
+    if texts and not quiet:
+        print(flush=True)
+    return "".join(texts).strip(), session_id, err
+
+
+def transcribe(wav_path: str) -> tuple[str, str]:
+    cli = find_cli()
+    state = load_state()
+    stt_session = state.get("stt_session")
+    # stt_session hech qachon foydalanuvchining ishchi sessiyasi bilan bir xil bo'lmasin
+    if stt_session and stt_session == state.get("session"):
+        stt_session = None
+    os.makedirs(STT_WORKDIR, exist_ok=True)
+    cmd = [cli, "run", "--format", "json"]
+    if stt_session:
+        cmd += ["--session", stt_session]
+    else:
+        cmd += ["--archived", "--title", "Ovoz STT transkripsiya"]
+    cmd += ["-m", STT_MODEL, "--file", wav_path, STT_PROMPT]
+
+    def remember_stt(sid: str) -> None:
+        st = load_state()
+        st["stt_session"] = sid
+        save_state(st)
+
+    text, _, err = _stream_json(cmd, on_session=remember_stt, quiet=True, cwd=STT_WORKDIR)
+    text = text.strip().strip('"').strip("«»").strip()
+    text = re.sub(r"^(Matn|Transkripsiya|Eshitilgan matn)\s*[:\-]\s*", "", text, flags=re.I).strip()
+    if not text:
+        return "", err.strip() or "nutq aniqlanmadi"
+    return text, ""
+
+
+def ask_agent(
+    text: str,
+    reset: bool = False,
+    session_override: str | None = None,
+    directory: str | None = None,
+) -> tuple[str, str | None]:
+    cli = find_cli()
+    state = load_state()
+    stt_sid = state.get("stt_session")
+
+    if reset:
+        session = None
+    elif session_override:
+        session = session_override
+    elif directory:
+        session = state.get("dirs", {}).get(directory)
+    else:
+        active = desktop_active_session()
+        saved = state.get("session")
+        if saved == stt_sid or (saved and not get_session_info(saved)):
+            saved = None
+        session = active or saved
+
+    if session == stt_sid:
+        session = None
+
+    sinfo = get_session_info(session) if session else None
+    effective_dir = directory or (sinfo.get("directory") if sinfo else None)
+    if sinfo:
+        proj_lbl = short_dir(sinfo.get("directory"))
+        print(f"🎯 Sessiya: {sinfo['title']}  [{proj_lbl}]  ({session})", flush=True)
+    elif session:
+        print(f"🎯 Sessiya: {session}", flush=True)
+    elif effective_dir:
+        print(f"🆕 Yangi sessiya: {pretty_dir(effective_dir)}", flush=True)
+
+    prompt = (
+        "Ovozli buyruq (foydalanuvchi mikrofon orqali aytdi): "
+        f"«{text}». Buni kompyuterda bajaring. Javobni qisqa qilib bering — "
+        "javob ovoz bilan o'qiladi, shuning uchun uzun ro'yxat va kod yozmang."
+    )
+    cmd = [cli, "run", "--auto", "--format", "json"]
+    if session:
+        cmd += ["--session", session]
+    else:
+        cmd += ["--title", text[:48] or "Ovozli boshqaruv"]
+    cmd.append(prompt)
+
+    def remember(sid: str) -> None:
+        st = load_state()
+        if sid != st.get("stt_session"):
+            st["session"] = sid
+            if effective_dir:
+                st.setdefault("dirs", {})[effective_dir] = sid
+            save_state(st)
+
+    cwd = os.path.abspath(os.path.expanduser(effective_dir)) if effective_dir and os.path.isdir(os.path.expanduser(effective_dir)) else None
+    ans, sid, _ = _stream_json(cmd, on_session=remember, cwd=cwd)
+    return ans, sid
+
+
+# ---------------------------------------------------------------- TTS
+
+
+def clean_for_speech(text: str) -> str:
+    text = re.sub(r"```.*?```", " Kod ko'rsatildi. ", text, flags=re.S)
+    text = re.sub(r"`([^`]*)`", r"\1", text)
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"https?://\S+", " havola ", text)
+    text = re.sub(r"[*_#>|]+", " ", text)
+    text = re.sub(r"^\s*[-–•]\s*", "", text, flags=re.M)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > 900:
+        cut = text[:900]
+        last = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+        text = cut[: last + 1] if last > 200 else cut
+    return text
+
+
+def speak(text: str) -> None:
+    import edge_tts
+
+    clean = clean_for_speech(text)
+    if not clean:
+        return
+    with tempfile.TemporaryDirectory() as td:
+        mp3 = os.path.join(td, "speech.mp3")
+        wav = os.path.join(td, "speech.wav")
+
+        async def synth():
+            await edge_tts.Communicate(clean, TTS_VOICE).save(mp3)
+
+        try:
+            asyncio.run(synth())
+        except Exception as e:
+            print(f"(TTS xato: {e})", file=sys.stderr)
+            return
+        subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-i", mp3, "-ar", "24000", "-ac", "1", wav],
+            check=False,
+        )
+        if not os.path.exists(wav):
+            return
+        play = subprocess.Popen(["pw-play", wav], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            play.wait()
+        except KeyboardInterrupt:
+            play.terminate()
+
+
+# ---------------------------------------------------------------- main
+
+
+def handle_audio(wav_path: str, args, reset: bool = False) -> str | None:
+    print("📝 Matnga aylantirilmoqda...", flush=True)
+    text, err = transcribe(wav_path)
+    if not text:
+        print(f"❌ Nutq aniqlanmadi: {err[:200]}", flush=True)
+        return None
+    print(f"🗣  Siz: {text}", flush=True)
+    if args.stt_only or args.no_agent:
+        return None
+    print("⚙️  OpenCode bajaradi...", flush=True)
+    answer, sid = ask_agent(text, reset=reset, session_override=args.session, directory=args.dir)
+    if sid:
+        args.session = sid
+    if answer and args.tts:
+        speak(answer)
+    elif not answer:
+        print("(agent javob bermadi)")
+    return sid
+
+
+def _print_target_banner(args) -> None:
+    if args.session:
+        sinfo = get_session_info(args.session)
+        if sinfo:
+            print(f"📌 Tanlangan sessiya: {sinfo['title']}  [{short_dir(sinfo.get('directory'))}]")
+        else:
+            print(f"📌 Tanlangan sessiya: {args.session}")
+    elif args.reset:
+        print(f"📌 Rejim: Yangi sessiya ochiladi  [{short_dir(args.dir or os.getcwd())}]")
+    elif args.dir:
+        print(f"📌 Tanlangan loyiha: {pretty_dir(args.dir)}")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="OpenCode orqali ovozli kompyuter boshqaruvi")
+    ap.add_argument("--once", action="store_true", help="bitta buyruq qabul qilib chiqish")
+    ap.add_argument("--auto", action="store_true", help="Enter bosmasdan: nutq boshlanishini kutib, jimlikda to'xtash")
+    ap.add_argument("--text", help="mikrofonsiz matn bilan sinash")
+    ap.add_argument("--wav", help="tayyor wav fayldan sinash")
+    ap.add_argument("--stt-only", action="store_true", help="faqat matnga aylantirish")
+    ap.add_argument("--no-tts", action="store_true", help="javobni ovoz bilan o'qimaslik")
+    ap.add_argument("--tts", action="store_true", help="javobni ovoz bilan o'qish (standart: faqat matn)")
+    ap.add_argument("--no-agent", action="store_true", help="agentga yubormaslik")
+    ap.add_argument("--reset", action="store_true", help="yangi OpenCode sessiyasini boshlash")
+    ap.add_argument("--session", help="aynan shu sessiya ID siga yuborish (masalan: ses_...)")
+    ap.add_argument("--dir", help="shu papkada/proyektda ishlash (masalan: ~/Desktop/loyiha)")
+    ap.add_argument("--list", action="store_true", help="barcha OpenCode sessiyalari ro'yxatini ko'rsatish")
+    ap.add_argument("--menu", action="store_true", help="strelkalar bilan interaktiv tanlash menyusi")
+    args = ap.parse_args()
+
+    if args.list:
+        list_sessions(directory=args.dir)
+        return
+
+    show_menu = args.menu or (
+        sys.stdin.isatty()
+        and not any([args.text, args.wav, args.auto, args.once, args.session, args.dir, args.reset, args.stt_only, args.no_agent])
+    )
+    if show_menu:
+        cfg = menu()
+        if not cfg:
+            return
+        args.reset = cfg.get("reset", False)
+        args.session = cfg.get("session", args.session)
+        args.dir = cfg.get("dir", args.dir)
+
+    if args.text:
+        print(f"🗣  Siz: {args.text}")
+        answer, _ = ask_agent(args.text, reset=args.reset, session_override=args.session, directory=args.dir)
+        if answer and args.tts:
+            speak(answer)
+        return
+
+    if args.wav:
+        handle_audio(args.wav, args, reset=args.reset)
+        return
+
+    print("🎯 Ovoz — OpenCode orqali ovozli boshqaruv")
+    _print_target_banner(args)
+    if args.auto:
+        print("Gapirishni boshlang; jimlik kelganda yozish to'xtaydi.")
+        print("⬅️  Orqaga (sessiya menyusiga): Ctrl+B  |  Chiqish: Ctrl+Q")
+    reset_once = args.reset
+    media_proc = None
+    if not args.auto:
+        media_proc = _spawn_media_watcher()
+        if media_proc:
+            print("🎧 Naushnikning play tugmasi Enter o'rnida ishlaydi.", flush=True)
+    try:
+        while True:
+            with tempfile.TemporaryDirectory() as td:
+                wav = os.path.join(td, "cmd.wav")
+                status = record_vad(wav) if args.auto else record_enter(wav, media_proc)
+
+                if status == "cancel":
+                    break
+                if status == "menu":
+                    cfg = menu()
+                    if cfg:
+                        args.reset = cfg.get("reset", False)
+                        args.session = cfg.get("session")
+                        args.dir = cfg.get("dir")
+                        reset_once = args.reset
+                        _print_target_banner(args)
+                    continue
+                if status != "ok" or not wav_is_usable(wav):
+                    print("🔇 Ovoz eshitilmadi (mikrofon jim yoki juda qisqa).", flush=True)
+                    if args.once:
+                        return
+                    continue
+
+                sid = handle_audio(wav, args, reset=reset_once)
+                if sid:
+                    reset_once = False
+                if args.once:
+                    return
+                print("\n" + "─" * 50, flush=True)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if media_proc is not None:
+            try:
+                media_proc.terminate()
+                media_proc.wait(timeout=3)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+    print("\n👋 To'xtatildi.")
+
+
+if __name__ == "__main__":
+    main()
